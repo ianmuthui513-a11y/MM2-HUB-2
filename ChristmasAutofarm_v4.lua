@@ -78,6 +78,16 @@ local cfg = {
 	mobileKillAll = false,    -- show the on-screen Kill All button
 	rageSize      = 90,       -- Rage Shoot button size in pixels
 	killAllSize   = 90,       -- Kill All button size in pixels
+	tpLobbyOnFull = false,    -- full bag: teleport to the lobby (innocent / sheriff only)
+	mobileFlingMurd    = false, -- show the on-screen Fling Murder button
+	mobileFlingSheriff = false, -- show the on-screen Fling Sheriff button
+	flingMurdSize      = 90,
+	flingSheriffSize   = 90,
+	mobileTpGame  = false,    -- show the on-screen Teleport to Game button
+	mobileTpLobby = false,    -- show the on-screen Teleport to Lobby button
+	tpGameSize    = 90,
+	buttonPos     = {},       -- saved positions of the floating buttons
+	tpLobbySize   = 90,
 	projWeeks   = 0,          -- earnings calculator: weeks
 	projDays    = 1,          -- earnings calculator: days
 	projHours   = 0,          -- earnings calculator: hours
@@ -91,7 +101,7 @@ local SAVE_FILE   = "NormalAutofarm_" .. tostring(LocalPlayer.UserId) .. ".json"
 local SAVED_KEYS  = { "autoFarm", "antiAFK", "autoLoad", "farmSpeed", "mode", "resetOnFull", "autoGrabGun", "fling", "avoidMurder", "murderDistance", "avoidContested", "autoVote", "periodicPause", "killAllAny", "lastTab", "theme", "buttonShape", "serverHop", "hopMinPlayers", "killAll", "shootMurderer",
 	"silentAim", "wallbang", "prediction", "espMurderer", "espSheriff", "espInnocent", "espName",
 	"espDistance", "espHealth", "espTracers", "espChams", "espFill", "espGunDrop",
-	"mobileShoot", "mobileBomb", "shootSize", "bombSize", "mobileRage", "mobileKillAll", "rageSize", "killAllSize", "lockHome", "lockButtons",
+	"mobileShoot", "mobileBomb", "shootSize", "bombSize", "mobileRage", "mobileKillAll", "rageSize", "killAllSize", "tpLobbyOnFull", "mobileFlingMurd", "mobileFlingSheriff", "flingMurdSize", "flingSheriffSize", "mobileTpGame", "mobileTpLobby", "tpGameSize", "tpLobbySize", "buttonPos", "lockHome", "lockButtons",
 	"projWeeks", "projDays", "projHours", "rateTokens", "rateSeconds" }
 
 -- Only the newest execution may write the save file. An older copy that is still running
@@ -144,6 +154,10 @@ local function loadSettings()
 	cfg.murderDistance = cfg.murderDistance < 10 and 24 or math.clamp(math.floor(cfg.murderDistance), 10, 60)
 	cfg.shootSize = math.clamp(cfg.shootSize, 60, 200)
 	cfg.bombSize = math.clamp(cfg.bombSize, 60, 200)
+	cfg.flingMurdSize = math.clamp(cfg.flingMurdSize, 60, 200)
+	cfg.flingSheriffSize = math.clamp(cfg.flingSheriffSize, 60, 200)
+	cfg.tpGameSize = math.clamp(cfg.tpGameSize, 60, 200)
+	cfg.tpLobbySize = math.clamp(cfg.tpLobbySize, 60, 200)
 	cfg.projWeeks = math.clamp(math.floor(cfg.projWeeks), 0, 52)
 	cfg.projDays = math.clamp(math.floor(cfg.projDays), 0, 30)
 	cfg.projHours = math.clamp(math.floor(cfg.projHours), 0, 23)
@@ -182,6 +196,31 @@ local function saveSettings()
 end
 
 loadSettings()
+
+-- saved button positions: dragging a button stores where it was dropped
+cfg.loadPos = function(name, default)
+	local p = typeof(cfg.buttonPos) == "table" and cfg.buttonPos[name]
+	if typeof(p) == "table" and typeof(p[1]) == "number" and typeof(p[2]) == "number"
+		and typeof(p[3]) == "number" and typeof(p[4]) == "number" then
+		return UDim2.new(p[1], p[2], p[3], p[4])
+	end
+	return default
+end
+
+-- every floating button registers itself here; the Save Locations button stores all of them
+cfg.posButtons = {}
+
+cfg.saveAllPos = function()
+	if typeof(cfg.buttonPos) ~= "table" then cfg.buttonPos = {} end
+	for name, btn in pairs(cfg.posButtons) do
+		local pos = btn.Position
+		cfg.buttonPos[name] = { pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }
+	end
+	saveSettings()
+	if cfg.notify then
+		cfg.notify("Button locations saved", Color3.fromRGB(70, 200, 110), "📍", "Locations", "saved")
+	end
+end
 
 -- Auto Load: re-runs your loadstring after every teleport / server hop (queue_on_teleport)
 -- and after every normal rejoin (a copy is saved into the executor's autoexec folder)
@@ -1232,48 +1271,66 @@ actionButton("ServerHop", function()
 	if cfg.hopNow then task.spawn(cfg.hopNow) end
 end)
 
--- server hop: finds a public server with enough players, queues the script and teleports
+-- server hop: searches about 20 seconds for a public server with enough players,
+-- says "Found server", then teleports (and tries another one if the teleport fails)
 do
 	-- the script is re-executed after the teleport: set HOP_URL to a raw link, or leave it empty
 	-- and keep a copy of this script in the executor workspace under HOP_FILE
 	local HOP_URL  = ""
 	local HOP_FILE = "ChristmasAutofarm_v3.lua"
+	local SEARCH_TIME = 20 -- seconds spent looking for servers
+	local HOSTS = { "games.roblox.com", "games.roproxy.com" }
 
-	local function httpRequest(url)
-		local body
+	local teleportService = game:GetService("TeleportService")
+	local red = Color3.fromRGB(255, 70, 70)
+	local green = Color3.fromRGB(70, 200, 110)
+
+	-- GET a Roblox API path through the executor request function, tries each host until one answers
+	local function httpJson(path)
 		local fn = request or (syn and syn.request) or http_request
-		if fn then
-			local ok, res = pcall(fn, { Url = url, Method = "GET" })
-			if ok and typeof(res) == "table" and res.Body then body = res.Body end
+		if not fn then return nil end
+		for _, host in ipairs(HOSTS) do
+			local ok, res = pcall(fn, { Url = "https://" .. host .. path, Method = "GET" })
+			if ok and typeof(res) == "table" and res.StatusCode == 200 and typeof(res.Body) == "string" then
+				local okJson, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+				if okJson and typeof(data) == "table" then return data end
+			end
 		end
-		if not body then
-			local ok, res = pcall(function() return game:HttpGet(url) end)
-			if ok and typeof(res) == "string" then body = res end
-		end
-		if not body then return nil end
-		local okJson, data = pcall(function() return HttpService:JSONDecode(body) end)
-		return okJson and data or nil
+		return nil
 	end
 
-	local function findServer()
-		local candidates, cursor = {}, nil
-		for _ = 1, 5 do
-			local url = "https://games.roblox.com/v1/games/" .. game.PlaceId
-				.. "/servers/Public?sortOrder=Desc&excludeFullGames=true&limit=100"
-			if cursor then url = url .. "&cursor=" .. cursor end
-			local data = httpRequest(url)
-			if not data or typeof(data.data) ~= "table" then break end
-			for _, sv in ipairs(data.data) do
-				if sv.id ~= game.JobId and sv.playing and sv.maxPlayers
-					and sv.playing >= cfg.hopMinPlayers and sv.playing < sv.maxPlayers - 1 then
-					table.insert(candidates, sv.id)
+	-- pages through the public server list for SEARCH_TIME seconds and keeps every server
+	-- that has at least Min Players, is not full and is not the one we are in
+	local function findServers()
+		local found, seen = {}, {}
+		local startedAt = os.clock()
+		local cursor = nil
+		while cfg.alive() and os.clock() - startedAt < SEARCH_TIME do
+			local path = "/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Desc&excludeFullGames=true&limit=100"
+			if cursor then path = path .. "&cursor=" .. cursor end
+			local data = httpJson(path)
+			if data and typeof(data.data) == "table" then
+				for _, sv in ipairs(data.data) do
+					if sv.id ~= game.JobId and not seen[sv.id] and sv.playing and sv.maxPlayers
+						and sv.playing >= cfg.hopMinPlayers and sv.playing < sv.maxPlayers - 1 then
+						seen[sv.id] = true
+						table.insert(found, sv)
+					end
 				end
+				cursor = data.nextPageCursor
+				if not cursor then
+					-- end of the list: done if something was found, otherwise look again from the top
+					if #found > 0 then break end
+					task.wait(2)
+				else
+					task.wait(0.5)
+				end
+			else
+				-- rate limited or the request failed, wait and try again
+				task.wait(2)
 			end
-			if #candidates >= 10 or not data.nextPageCursor then break end
-			cursor = data.nextPageCursor
 		end
-		if #candidates == 0 then return nil end
-		return candidates[math.random(1, #candidates)]
+		return found
 	end
 
 	local function queueScript()
@@ -1289,47 +1346,70 @@ do
 		if q then pcall(q, code) end
 	end
 
-	-- ServerHop button: hops right now (a random public server, or any new server if none is found)
-	local hopping = false
-	local deadline = os.clock() + math.random(25 * 60, 30 * 60)
-	cfg.hopNow = function()
-		if hopping then return end
-		hopping = true
-		cfg.notify("Looking for a new server...", C.accent, "🌐", "Server Hop", "new server")
-		local id = findServer()
+	-- search, notify, teleport; returns true once a teleport has started
+	local function attemptHop()
+		cfg.notify("Looking for a server with " .. cfg.hopMinPlayers .. "+ players...", C.accent, "🌐", "Server Hop", "server", 4)
+		local servers = findServers()
+		if #servers == 0 then
+			cfg.notify("No server found, try again", red, "⚠", "Server Hop", "No server found")
+			return false
+		end
+
 		queueScript()
-		local TeleportService = game:GetService("TeleportService")
-		local ok = pcall(function()
-			if id then
-				TeleportService:TeleportToPlaceInstance(game.PlaceId, id, LocalPlayer)
-			else
-				TeleportService:Teleport(game.PlaceId, LocalPlayer)
-			end
-		end)
-		if not ok then cfg.notify("Teleport failed, try again", Color3.fromRGB(255, 70, 70), "⚠", "Server Hop", "failed") end
-		-- the timer starts over: the 25-30 minutes count again from this hop (and again in the new server)
-		deadline = os.clock() + math.random(25 * 60, 30 * 60)
-		task.wait(15)
-		hopping = false
+		for _ = 1, 4 do
+			if #servers == 0 then break end
+			local sv = table.remove(servers, math.random(#servers))
+			cfg.notify("Found server (" .. sv.playing .. "/" .. sv.maxPlayers .. " players)", green, "✔", "Server Hop", "Found server")
+			task.wait(1.5)
+
+			local failed = false
+			local connection = teleportService.TeleportInitFailed:Connect(function(player)
+				if player == LocalPlayer then failed = true end
+			end)
+			local okTeleport = pcall(function()
+				teleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LocalPlayer)
+			end)
+			if not okTeleport then failed = true end
+
+			-- a working teleport takes us out of the game, a failed one reports back within a few seconds
+			local t0 = os.clock()
+			while not failed and os.clock() - t0 < 10 do task.wait(0.25) end
+			connection:Disconnect()
+			if not failed then return true end
+
+			cfg.notify("Teleport failed, trying another server", red, "⚠", "Server Hop", "failed")
+			task.wait(1)
+		end
+		return false
 	end
 
-	task.spawn(function()
+	local hopping = false
+	local deadline = os.clock() + math.random(25 * 60, 30 * 60)
+
+	-- one hop at a time, the 25-30 minute timer starts over after every attempt
+	local function hop()
+		if hopping then return false end
+		hopping = true
+		local started = false
+		local ok, err = pcall(function() started = attemptHop() end)
+		if not ok then warn("[Autofarm] server hop: " .. tostring(err)) end
 		deadline = os.clock() + math.random(25 * 60, 30 * 60)
+		if started then task.wait(15) end
+		hopping = false
+		return started
+	end
+
+	-- ServerHop button: hops right now
+	cfg.hopNow = hop
+
+	task.spawn(function()
 		while cfg.alive() do
 			task.wait(1)
 			if not cfg.serverHop then
 				deadline = os.clock() + math.random(25 * 60, 30 * 60)
-			elseif os.clock() >= deadline then
-				local id = findServer()
-				if id then
-					queueScript()
-					pcall(function()
-						game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, id, LocalPlayer)
-					end)
-					task.wait(15)
-				end
+			elseif os.clock() >= deadline and not hopping then
 				-- no server found or teleport failed: try again shortly
-				deadline = os.clock() + 20
+				if not hop() then deadline = os.clock() + 20 end
 			end
 		end
 	end)
@@ -1343,6 +1423,11 @@ end)
 
 toggle("Shoot Murderer", "full bag + gun: shoots murderer", cfg.shootMurderer, function(s)
 	cfg.shootMurderer = s
+	saveSettings()
+end)
+
+toggle("Teleport to Lobby", "full bag: innocent / sheriff go to lobby", cfg.tpLobbyOnFull, function(s)
+	cfg.tpLobbyOnFull = s
 	saveSettings()
 end)
 
@@ -1950,14 +2035,8 @@ toggle("Auto Grab Gun", "picks up the dropped gun", cfg.autoGrabGun, function(s)
 end)
 
 sectionLabel("Actions")
-actionButton("Shoot Murderer Now", function()
-	task.spawn(function() shootMurdererNow(true) end)
-end)
 actionButton("Wallbang Murderer Now", function()
 	task.spawn(function() shootMurdererNow(true, true) end)
-end)
-actionButton("Kill All", function()
-	task.spawn(function() killAllAnyGame(nil, true) end)
 end)
 
 ----------------------------------------------------------------------
@@ -1996,6 +2075,11 @@ toggle("Lock All Buttons", "the mobile buttons stay where they are", cfg.lockBut
 	saveSettings()
 end)
 
+sectionLabel("Positions")
+actionButton("Save Locations", function()
+	cfg.saveAllPos()
+end)
+
 sectionLabel("Silent Aim")
 toggle("Silent Aim", "shows the Shoot Murder button", cfg.mobileShoot, function(s)
 	cfg.mobileShoot = s
@@ -2032,6 +2116,54 @@ slider("Kill All Size", 60, 200, cfg.killAllSize, "px", function(v)
 	saveSettings()
 end)
 
+sectionLabel("Fling Murder")
+toggle("Fling Murder", "shows the Fling Murder button", cfg.mobileFlingMurd, function(s)
+	cfg.mobileFlingMurd = s
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+slider("Fling Murder Size", 60, 200, cfg.flingMurdSize, "px", function(v)
+	cfg.flingMurdSize = v
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+
+sectionLabel("Fling Sheriff")
+toggle("Fling Sheriff", "shows the Fling Sheriff button", cfg.mobileFlingSheriff, function(s)
+	cfg.mobileFlingSheriff = s
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+slider("Fling Sheriff Size", 60, 200, cfg.flingSheriffSize, "px", function(v)
+	cfg.flingSheriffSize = v
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+
+sectionLabel("Teleport to Game")
+toggle("Teleport to Game", "shows the Teleport to Game button", cfg.mobileTpGame, function(s)
+	cfg.mobileTpGame = s
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+slider("Teleport to Game Size", 60, 200, cfg.tpGameSize, "px", function(v)
+	cfg.tpGameSize = v
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+
+sectionLabel("Teleport to Lobby")
+toggle("Teleport to Lobby", "shows the Teleport to Lobby button", cfg.mobileTpLobby, function(s)
+	cfg.mobileTpLobby = s
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+slider("Teleport to Lobby Size", 60, 200, cfg.tpLobbySize, "px", function(v)
+	cfg.tpLobbySize = v
+	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+
 sectionLabel("Bomb Jump")
 toggle("Bomb Jump", "shows the Bomb Jump button", cfg.mobileBomb, function(s)
 	cfg.mobileBomb = s
@@ -2057,17 +2189,132 @@ actionButton("Fling Sheriff", function()
 	if cfg.flingRole then task.spawn(cfg.flingRole, "Sheriff") end
 end)
 
-sectionLabel("Mobile Buttons")
-toggle("Rage Shoot Button", "floating button on your screen", cfg.mobileRage, function(s)
-	cfg.mobileRage = s
-	if applyMobileButtons then applyMobileButtons() end
-	saveSettings()
+sectionLabel("Teleport")
+actionButton("Teleport to Lobby", function()
+	if cfg.teleportLobby then task.spawn(cfg.teleportLobby) end
 end)
-toggle("Kill All Button", "floating button on your screen", cfg.mobileKillAll, function(s)
-	cfg.mobileKillAll = s
-	if applyMobileButtons then applyMobileButtons() end
-	saveSettings()
+actionButton("Teleport to Game", function()
+	if cfg.teleportGame then task.spawn(cfg.teleportGame) end
 end)
+
+-- teleports to the Lobby model in workspace: lands on one of its spawns, else on top of the model
+do
+	local red = Color3.fromRGB(255, 70, 70)
+	local green = Color3.fromRGB(70, 200, 110)
+
+	cfg.teleportLobby = function()
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local lobby = workspace:FindFirstChild("Lobby")
+		if not (hrp and lobby) then
+			cfg.notify("Lobby not found", red, "⚠", "Teleport", "Lobby")
+			return
+		end
+
+		local targetPos = nil
+		local spawns = lobby:FindFirstChild("Spawns")
+		if spawns then
+			local parts = {}
+			if spawns:IsA("BasePart") then table.insert(parts, spawns) end
+			for _, inst in ipairs(spawns:GetDescendants()) do
+				if inst:IsA("BasePart") then table.insert(parts, inst) end
+			end
+			if #parts > 0 then
+				targetPos = parts[math.random(#parts)].Position + Vector3.new(0, 4, 0)
+			end
+		end
+
+		-- no spawns: drop a ray onto the lobby from above its middle
+		if not targetPos then
+			local okBox, boxCFrame, boxSize = pcall(function() return lobby:GetBoundingBox() end)
+			if not okBox then
+				cfg.notify("Lobby has no parts", red, "⚠", "Teleport", "Lobby")
+				return
+			end
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Include
+			params.FilterDescendantsInstances = { lobby }
+			local top = boxCFrame.Position + Vector3.new(0, boxSize.Y / 2 + 5, 0)
+			local hit = workspace:Raycast(top, Vector3.new(0, -(boxSize.Y + 50), 0), params)
+			targetPos = (hit and hit.Position or boxCFrame.Position) + Vector3.new(0, 4, 0)
+		end
+
+		hrp.CFrame = CFrame.new(targetPos)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		cfg.notify("Teleported to Lobby", green, "🏠", "Teleport", "Lobby")
+	end
+end
+
+-- remembers where we spawned when the round started, Teleport to Game takes us back there
+do
+	local recordedFor = nil -- character whose spawn was saved this round
+	local lastPos, steady = nil, 0
+
+	-- the map model of the running round (the one that holds the CoinContainer)
+	local function findMap()
+		for _, m in ipairs(workspace:GetChildren()) do
+			if m:IsA("Model") and m:FindFirstChild("CoinContainer") then return m end
+		end
+		return nil
+	end
+
+	-- true once the position is inside the map; while no map exists, true when it is outside the lobby
+	local function inGame(pos)
+		local map = findMap()
+		local target = map or workspace:FindFirstChild("Lobby")
+		if not (target and target:IsA("Model")) then return true end
+		local ok, boxCFrame, boxSize = pcall(function() return target:GetBoundingBox() end)
+		if not ok then return true end
+		local rel = boxCFrame:PointToObjectSpace(pos)
+		local half = boxSize / 2 + Vector3.new(40, 40, 40)
+		local inside = math.abs(rel.X) <= half.X and math.abs(rel.Y) <= half.Y and math.abs(rel.Z) <= half.Z
+		if map then return inside end
+		return not inside
+	end
+
+	task.spawn(function()
+		while cfg.alive() do
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local alive = LocalPlayer:GetAttribute("Alive") == true and hrp ~= nil
+			if not alive then
+				recordedFor, lastPos, steady = nil, nil, 0
+			elseif recordedFor ~= char then
+				-- saved at the first spot inside the game where we stand still, never a lobby position
+				if inGame(hrp.Position) and lastPos and (hrp.Position - lastPos).Magnitude < 3 then
+					steady += 1
+				else
+					steady = 0
+				end
+				lastPos = hrp.Position
+				if steady >= 2 then
+					stats.gameSpawn = hrp.CFrame
+					recordedFor = char
+				end
+			end
+			task.wait(0.1)
+		end
+	end)
+
+	cfg.teleportGame = function()
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		-- the farm also remembers the first spot of every life, use it when the saved one is missing
+		if not stats.gameSpawn and stats.spawnFor == char and stats.spawnCFrame then
+			stats.gameSpawn = stats.spawnCFrame
+		end
+		if not stats.gameSpawn then
+			cfg.notify("No game spawn saved yet", Color3.fromRGB(255, 70, 70), "⚠", "Teleport", "game spawn")
+			return
+		end
+		if not hrp then return end
+		hrp.CFrame = stats.gameSpawn
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		cfg.notify("Teleported to your spawn", Color3.fromRGB(70, 200, 110), "📍", "Teleport", "spawn")
+	end
+end
 
 sectionLabel("Movement")
 toggle("Noclip", "walk through walls", cfg.noclip, function(s) cfg.noclip = s end)
@@ -2284,7 +2531,8 @@ end)
 local floatBtn = Instance.new("TextButton")
 floatBtn.Name = "OpenButton"
 floatBtn.Size = UDim2.new(0, 50, 0, 50)
-floatBtn.Position = UDim2.new(0, 16, 0.5, -25)
+floatBtn.Position = cfg.loadPos("OpenButton", UDim2.new(0, 16, 0.5, -25))
+cfg.posButtons["OpenButton"] = floatBtn
 floatBtn.BackgroundColor3 = C.accent
 floatBtn.AutoButtonColor = false
 floatBtn.Text = "🎄"
@@ -2939,7 +3187,8 @@ local function makeMobileButton(name, color, startPos, onTap)
 	local btn = Instance.new("TextButton")
 	btn.Name = name
 	btn.AnchorPoint = Vector2.new(0.5, 0.5)
-	btn.Position = startPos
+	btn.Position = cfg.loadPos(name, startPos)
+	cfg.posButtons[name] = btn
 	btn.BackgroundColor3 = color
 	btn.BackgroundTransparency = 0.15
 	btn.AutoButtonColor = false
@@ -3104,8 +3353,36 @@ do
 	end)
 	decorate(killBtn, "☠", "Kill All")
 
+	local flingMurdBtn = makeMobileButton("FlingMurder", Color3.fromRGB(200, 50, 50), UDim2.new(0.55, 0, 0.55, 0), function()
+		if cfg.flingRole then cfg.flingRole("Murderer") end
+	end)
+	decorate(flingMurdBtn, "💨", "Fling Murder")
+
+	local flingSheriffBtn = makeMobileButton("FlingSheriff", Color3.fromRGB(50, 110, 220), UDim2.new(0.55, 0, 0.75, 0), function()
+		if cfg.flingRole then cfg.flingRole("Sheriff") end
+	end)
+	decorate(flingSheriffBtn, "💨", "Fling Sheriff")
+
+	local tpGameBtn = makeMobileButton("TeleportGame", Color3.fromRGB(40, 150, 90), UDim2.new(0.4, 0, 0.55, 0), function()
+		if cfg.teleportGame then cfg.teleportGame() end
+	end)
+	decorate(tpGameBtn, "🎮", "TP to Game")
+
+	local tpLobbyBtn = makeMobileButton("TeleportLobby", Color3.fromRGB(150, 100, 40), UDim2.new(0.4, 0, 0.75, 0), function()
+		if cfg.teleportLobby then cfg.teleportLobby() end
+	end)
+	decorate(tpLobbyBtn, "🏠", "TP to Lobby")
+
 	applyMobileButtons = function()
 		baseApply()
+		tpGameBtn.Visible = cfg.mobileTpGame
+		tpGameBtn.Size = UDim2.new(0, cfg.tpGameSize, 0, cfg.tpGameSize)
+		tpLobbyBtn.Visible = cfg.mobileTpLobby
+		tpLobbyBtn.Size = UDim2.new(0, cfg.tpLobbySize, 0, cfg.tpLobbySize)
+		flingMurdBtn.Visible = cfg.mobileFlingMurd
+		flingMurdBtn.Size = UDim2.new(0, cfg.flingMurdSize, 0, cfg.flingMurdSize)
+		flingSheriffBtn.Visible = cfg.mobileFlingSheriff
+		flingSheriffBtn.Size = UDim2.new(0, cfg.flingSheriffSize, 0, cfg.flingSheriffSize)
 		rageBtn.Visible = cfg.mobileRage
 		rageBtn.Size = UDim2.new(0, cfg.rageSize, 0, cfg.rageSize)
 		killBtn.Visible = cfg.mobileKillAll
@@ -3545,6 +3822,18 @@ local function fullBagRoutine()
 
 	if token ~= fullBagToken then return end
 
+	-- teleport to the lobby once the bag is full: innocent and sheriff only, never the murderer
+	do
+		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		local isMurderer = myRoleName() == "Murderer" or findTool(LocalPlayer, "Knife") ~= nil
+		if cfg.tpLobbyOnFull and not isMurderer and roundActive and bagFull
+			and hum and hum.Health > 0 and not stats.lobbyTpDone then
+			stats.lobbyTpDone = true
+			if cfg.teleportLobby then cfg.teleportLobby() end
+			return
+		end
+	end
+
 	-- reset only as a plain innocent: murderer and sheriff keep their role
 	local role = myRoleName()
 	local armed = role == "Murderer" or role == "Sheriff"
@@ -3570,7 +3859,7 @@ end
 -- so the routine that started at full bag ended early. Start it again as soon as we hold one.
 task.spawn(function()
 	while cfg.alive() do
-		if roundActive and bagFull and not fullBagRunning and LocalPlayer:GetAttribute("Alive") == true then
+		if roundActive and bagFull and not fullBagRunning and not stats.lobbyTpDone and LocalPlayer:GetAttribute("Alive") == true then
 			local lateGun = cfg.shootMurderer and findTool(LocalPlayer, "Gun") and getMurderer()
 			local lateKnife = cfg.killAll and findTool(LocalPlayer, "Knife")
 			if lateGun or lateKnife then startFullBag() end
@@ -3602,6 +3891,7 @@ do
 			coinsStartedEv.OnClientEvent:Connect(function()
 				roundActive = true
 				bagFull = false
+				stats.lobbyTpDone = false
 				TokenCalc.onRoundStart()
 			end)
 		end
@@ -3624,6 +3914,7 @@ do
 				end
 				if eventFull and not bagFull then
 					bagFull = true
+					stats.lobbyTpDone = false
 					cfg.notify("Full bag reached!", Color3.fromRGB(255, 205, 70), "💰", "Bag", "Full bag reached!")
 					startFullBag()
 				end
@@ -3633,6 +3924,7 @@ do
 			startEv.OnClientEvent:Connect(function()
 				roundActive = true
 				bagFull = false
+				stats.lobbyTpDone = false
 				stats.coins = 0
 				coinStat.Text = "0"
 				bagMax = cfg.bagMax
@@ -3644,6 +3936,7 @@ do
 				roundActive = false
 				bagFull = false
 				myRole = nil
+				stats.gameSpawn = nil
 			end)
 		end
 	end
@@ -4752,6 +5045,69 @@ do
 		end
 end
 
+-- classic fling: our root sits inside the target's root and spins at huge velocity until they are thrown.
+-- Returns true when the target got thrown, then puts us back at home.
+cfg.classicFling = function(targetChar, maxTime, home)
+	local myChar = LocalPlayer.Character
+	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	local targetHum = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
+	local targetRoot = targetChar and (targetChar:FindFirstChild("HumanoidRootPart") or targetChar:FindFirstChild("Head"))
+	if not (myHum and myRoot and targetHum and targetRoot) then return false end
+	if myHum.Health <= 0 or targetHum.Health <= 0 then return false end
+
+	home = home or myRoot.CFrame
+	local oldHeight = workspace.FallenPartsDestroyHeight
+	pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
+
+	local offsets = {
+		Vector3.new(0, 1.5, 0),
+		Vector3.new(0, -1.5, 0),
+		Vector3.new(2.25, 1.5, -2.25),
+		Vector3.new(-2.25, -1.5, 2.25),
+	}
+	local flung = false
+
+	pcall(function()
+		local startedAt = os.clock()
+		local step = 0
+		while cfg.alive() and os.clock() - startedAt < (maxTime or 2.5) do
+			if not (targetRoot.Parent and targetHum.Health > 0 and myRoot.Parent and myHum.Health > 0) then break end
+			-- thrown: moving faster than any player can, or already below the map
+			if targetRoot.AssemblyLinearVelocity.Magnitude > 500 or targetRoot.Position.Y < -300 then
+				flung = true
+				break
+			end
+			step += 1
+			-- stay on top of the target even while they run
+			local lead = targetHum.MoveDirection * targetRoot.AssemblyLinearVelocity.Magnitude / 10
+			local offset = offsets[step % #offsets + 1]
+			myRoot.CFrame = CFrame.new(targetRoot.Position + offset) * CFrame.Angles(math.rad(90 * step), 0, 0) + lead
+			myRoot.AssemblyLinearVelocity = Vector3.new(9e7, 9e8, 9e7)
+			myRoot.AssemblyAngularVelocity = Vector3.new(9e8, 9e8, 9e8)
+			RunService.Heartbeat:Wait()
+		end
+	end)
+
+	-- stop spinning and go back to where we were
+	local backAt, frames = os.clock(), 0
+	while cfg.alive() and myRoot.Parent and os.clock() - backAt < 1.5 do
+		myRoot.CFrame = home
+		for _, part in ipairs(myChar:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.AssemblyLinearVelocity = Vector3.zero
+				part.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+		if myHum.Health > 0 then myHum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+		frames += 1
+		if frames >= 8 and (myRoot.Position - home.Position).Magnitude < 5 then break end
+		RunService.Heartbeat:Wait()
+	end
+	pcall(function() workspace.FallenPartsDestroyHeight = oldHeight end)
+	return flung
+end
+
 local FLING_RANGE = 20
 local flingCooldown = {}
 
@@ -4781,7 +5137,7 @@ local function flingNearby()
 	flingCooldown[target] = os.clock() + 3
 	local home = hrp.CFrame
 	task.spawn(function()
-		local ok, err = pcall(pulseFlingDown, target.Character, 0.8, { home = home, cam = false })
+		local ok, err = pcall(cfg.classicFling, target.Character, 2.5, home)
 		if not ok then warn("[Autofarm] fling: " .. tostring(err)) end
 		flingBusy = false
 	end)
@@ -4817,10 +5173,15 @@ cfg.flingRole = function(roleName)
 	end
 
 	flingBusy = true
-	cfg.notify("Flinging " .. target.Name, cfg.roleColors[roleName] or C.accent, "💨", "Fling", target.Name)
-	local ok, err = pcall(pulseFlingDown, target.Character, 0.8, { home = hrp.CFrame, cam = false })
-	if not ok then warn("[Autofarm] fling: " .. tostring(err)) end
+	local ok, flung = pcall(cfg.classicFling, target.Character, 2.5, hrp.CFrame)
+	if not ok then warn("[Autofarm] fling: " .. tostring(flung)) end
 	flingBusy = false
+	local label = roleName == "Murderer" and "Murderer" or "Sheriff"
+	if ok and flung then
+		cfg.notify("Successfully flinged " .. label, cfg.roleColors[roleName] or C.accent, "💨", "Fling", label)
+	else
+		cfg.notify("Could not fling " .. label, Color3.fromRGB(255, 70, 70), "⚠", "Fling", label)
+	end
 end
 
 task.spawn(function()
