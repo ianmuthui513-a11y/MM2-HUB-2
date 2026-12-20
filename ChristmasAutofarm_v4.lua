@@ -5,7 +5,7 @@
 -- ============================================================
 do
 	local slot = [==[
-loadstring(game:HttpGet("https://raw.githubusercontent.com/ianmuthui513-a11y/Mm2/refs/heads/main/ChristmasAutofarm_v4.lua?token=GHSAT0AAAAAAETYVZYFMLI5NLOMD5SPA2XK2ZG22VQ"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/ianmuthui513-a11y/MM2-HUB-2/refs/heads/main/ChristmasAutofarm_v4.lua"))()
 ]==]
 	pcall(function() getgenv().NormalAutofarmAutoLoadCode = slot end)
 	AUTOLOAD_CODE_FALLBACK = slot
