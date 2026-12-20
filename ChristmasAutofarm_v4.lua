@@ -58,6 +58,10 @@ local cfg = {
 	silentAim  = false,      -- gun shots always aim at the murderer
 	wallbang   = false,       -- gun shots go through walls and always hit the murderer
 	prediction = true,        -- lead the murderer by your ping
+	knifeAim   = false,       -- knife throws always aim at the player closest to your cursor
+	knifeFov   = 250,         -- knife silent aim FOV radius in pixels
+	killAura   = false,       -- stab everyone inside the radius
+	auraRadius = 20,          -- kill aura radius in studs
 	espMurderer = false,
 	espSheriff  = false,
 	espInnocent = false,
@@ -70,6 +74,7 @@ local cfg = {
 	espGunDrop  = false,
 	mobileShoot = false,      -- show the on-screen Shoot Murder button
 	mobileBomb  = false,      -- show the on-screen Bomb Jump button
+	bombJump    = false,      -- holding the FakeBomb and tapping it launches you up
 	shootSize   = 90,         -- Shoot Murder button size in pixels
 	bombSize    = 90,         -- Bomb Jump button size in pixels
 	lockHome      = false,    -- the open (home) button cannot be moved
@@ -89,9 +94,9 @@ local cfg = {
 local HttpService = game:GetService("HttpService")
 local SAVE_FILE   = "NormalAutofarm_" .. tostring(LocalPlayer.UserId) .. ".json"
 local SAVED_KEYS  = { "autoFarm", "antiAFK", "autoLoad", "farmSpeed", "mode", "resetOnFull", "autoGrabGun", "fling", "avoidMurder", "murderDistance", "avoidContested", "autoVote", "periodicPause", "killAllAny", "lastTab", "theme", "buttonShape", "serverHop", "hopMinPlayers", "killAll", "shootMurderer",
-	"silentAim", "wallbang", "prediction", "espMurderer", "espSheriff", "espInnocent", "espName",
+	"silentAim", "wallbang", "prediction", "knifeAim", "knifeFov", "killAura", "auraRadius", "espMurderer", "espSheriff", "espInnocent", "espName",
 	"espDistance", "espHealth", "espTracers", "espChams", "espFill", "espGunDrop",
-	"mobileShoot", "mobileBomb", "shootSize", "bombSize", "mobileRage", "mobileKillAll", "rageSize", "killAllSize", "lockHome", "lockButtons",
+	"mobileShoot", "mobileBomb", "bombJump", "shootSize", "bombSize", "mobileRage", "mobileKillAll", "rageSize", "killAllSize", "lockHome", "lockButtons",
 	"projWeeks", "projDays", "projHours", "rateTokens", "rateSeconds" }
 
 -- Only the newest execution may write the save file. An older copy that is still running
@@ -1949,6 +1954,24 @@ toggle("Auto Grab Gun", "picks up the dropped gun", cfg.autoGrabGun, function(s)
 	saveSettings()
 end)
 
+sectionLabel("Knife")
+toggle("Knife Silent Aim", "knife throws hit the player closest to your cursor", cfg.knifeAim, function(s)
+	cfg.knifeAim = s
+	saveSettings()
+end)
+slider("Knife Aim FOV", 30, 800, cfg.knifeFov, " px", function(v)
+	cfg.knifeFov = v
+	saveSettings()
+end)
+toggle("Kill Aura", "stabs everyone inside the radius", cfg.killAura, function(s)
+	cfg.killAura = s
+	saveSettings()
+end)
+slider("Kill Aura Radius", 5, 60, cfg.auraRadius, " studs", function(v)
+	cfg.auraRadius = v
+	saveSettings()
+end)
+
 sectionLabel("Actions")
 actionButton("Shoot Murderer Now", function()
 	task.spawn(function() shootMurdererNow(true) end)
@@ -2036,6 +2059,10 @@ sectionLabel("Bomb Jump")
 toggle("Bomb Jump", "shows the Bomb Jump button", cfg.mobileBomb, function(s)
 	cfg.mobileBomb = s
 	if applyMobileButtons then applyMobileButtons() end
+	saveSettings()
+end)
+toggle("Bomb Jump On Use", "tapping the bomb in your hand launches you", cfg.bombJump, function(s)
+	cfg.bombJump = s
 	saveSettings()
 end)
 slider("Bomb Jump Size", 60, 200, cfg.bombSize, "px", function(v)
@@ -2840,11 +2867,137 @@ oldSilentNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self
 end))
 
 ----------------------------------------------------------------------
+-- Knife silent aim and kill aura
+----------------------------------------------------------------------
+local KNIFE_PARTS   = { "HumanoidRootPart", "UpperTorso", "Torso", "LowerTorso", "Head" }
+local STAB_COOLDOWN = 0.9
+local knifeRoot     = nil -- locked target for the knife throw, refreshed off the hook
+
+---Return the player whose root projects closest to the cursor within the FOV.
+---@return Player?
+local function getClosestPlayer()
+	local closest, closestDist = nil, math.huge
+	local mousePos = UserInputService:GetMouseLocation()
+	local camera = workspace.CurrentCamera
+	if not camera then return nil end
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == LocalPlayer or not isRoundAlive(player) then continue end
+		local _, root = aliveParts(player)
+		if not root then continue end
+
+		local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
+		if not onScreen then continue end
+
+		local dist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+		if dist <= cfg.knifeFov and dist < closestDist then
+			closest, closestDist = player, dist
+		end
+	end
+
+	return closest
+end
+
+-- Refresh the target off the hook so the hook stays cheap
+task.spawn(function()
+	while cfg.alive() do
+		local root = nil
+		if cfg.knifeAim then
+			local target = getClosestPlayer()
+			if target then
+				local _, targetRoot = aliveParts(target)
+				root = targetRoot
+			end
+		end
+		knifeRoot = root
+		task.wait(0.05)
+	end
+end)
+
+-- Rewrites the aim point of the knife throw so it always lands on the locked target
+local oldKnifeNamecall
+oldKnifeNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+	if cfg.knifeAim and knifeRoot and knifeRoot.Parent and not checkcaller() and getnamecallmethod() == "FireServer"
+		and typeof(self) == "Instance" and self.Name == "KnifeThrown" and cfg.alive() then
+		local args = { ... }
+		local pos = knifeRoot.Position
+		if cfg.prediction then
+			pos = pos + knifeRoot.AssemblyLinearVelocity * silentPing
+		end
+		args[2] = CFrame.new(pos)
+		return oldKnifeNamecall(self, unpack(args))
+	end
+	return oldKnifeNamecall(self, ...)
+end))
+
+-- Kill aura: stabs everyone inside the radius from where you stand, no teleporting
+task.spawn(function()
+	local lastStab = -10
+	while cfg.alive() do
+		task.wait(0.05)
+		if not cfg.killAura or os.clock() - lastStab < STAB_COOLDOWN then continue end
+
+		local knife = findTool(LocalPlayer, "Knife")
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+		if not (knife and hum and myRoot and hum.Health > 0) then continue end
+
+		-- everyone alive inside the radius
+		local targets = {}
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player == LocalPlayer or not isRoundAlive(player) then continue end
+			local _, root = aliveParts(player)
+			if root and (root.Position - myRoot.Position).Magnitude <= cfg.auraRadius then
+				table.insert(targets, player)
+			end
+		end
+		if #targets == 0 then continue end
+
+		if knife.Parent ~= char then
+			pcall(function() hum:EquipTool(knife) end)
+			task.wait(0.15)
+		end
+
+		lastStab = os.clock()
+		local events = knife:FindFirstChild("Events")
+		local stabbed = events and events:FindFirstChild("KnifeStabbed")
+		local touched = events and events:FindFirstChild("HandleTouched")
+		local handle = knife:FindFirstChild("Handle") or knife:FindFirstChildWhichIsA("BasePart")
+
+		if stabbed and touched then
+			stabbed:FireServer()
+			task.wait(0.08)
+		end
+
+		for _, player in ipairs(targets) do
+			local _, root = aliveParts(player)
+			if not root then continue end
+			if touched then touched:FireServer(root) end
+
+			-- touch sweep as a fallback for knives without the stab remotes
+			if handle and typeof(firetouchinterest) == "function" then
+				for _, partName in ipairs(KNIFE_PARTS) do
+					local part = player.Character and player.Character:FindFirstChild(partName)
+					if part then
+						pcall(function()
+							firetouchinterest(handle, part, 0)
+							firetouchinterest(handle, part, 1)
+						end)
+					end
+				end
+			end
+		end
+		pcall(function() knife:Activate() end)
+	end
+end)
+
+----------------------------------------------------------------------
 -- Mobile buttons
 ----------------------------------------------------------------------
-local BOMB_COOLDOWN = 20 -- seconds, my own value: the game has no Bomb Jump to read one from
-local BOMB_POWER    = 70 -- upward launch speed in studs per second
+local BOMB_COOLDOWN = 2  -- seconds between button jumps
 local bombReadyAt   = 0
+local bombBusy      = false
 local shootBusy     = false
 local lastGunImage  = nil
 
@@ -2907,31 +3060,125 @@ mobileShootAction = function()
 	shootBusy = false
 end
 
--- Launches the character straight up, then waits out the cooldown
-mobileBombAction = function()
-	-- needs a bomb tool in the backpack or hand
-	local ownsBomb = false
-	for _, holder in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
-		if holder then
-			for _, tool in ipairs(holder:GetChildren()) do
-				if tool:IsA("Tool") and string.find(string.lower(tool.Name), "bomb", 1, true) then ownsBomb = true end
-			end
-		end
+-- Bomb Jump (from Pulse): uses the FakeBomb tool and its Remote
+
+---Launch the character straight up with its own jump velocity.
+local function bombLaunch()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hum and hrp and hum.Health > 0) then return end
+
+	local power
+	if hum.UseJumpPower == false then
+		power = math.sqrt(2 * workspace.Gravity * math.max(hum.JumpHeight, 1))
+	else
+		power = math.max(hum.JumpPower, 50)
 	end
-	if not ownsBomb then
+
+	local velocity = hrp.AssemblyLinearVelocity
+	hrp.AssemblyLinearVelocity = Vector3.new(velocity.X, power, velocity.Z)
+	pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+end
+
+---Find the FakeBomb in the hand, the Toys folder or the backpack.
+---@return Tool?
+local function findFakeBomb()
+	local char = LocalPlayer.Character
+	local held = char and char:FindFirstChild("FakeBomb")
+	if held then return held end
+
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if not backpack then return nil end
+	local toys = backpack:FindFirstChild("Toys")
+	return (toys and toys:FindFirstChild("FakeBomb")) or backpack:FindFirstChild("FakeBomb")
+end
+
+---Put the FakeBomb in the hand and weld it to the grip.
+---@return Tool?
+local function holdFakeBomb()
+	local char = LocalPlayer.Character
+	if not (char and char:FindFirstChildOfClass("Humanoid")) then return nil end
+	local bomb = findFakeBomb()
+	if not bomb then return nil end
+
+	pcall(function() bomb.Parent = char end)
+	task.wait(0.08)
+	bomb = char:FindFirstChild("FakeBomb") or bomb
+
+	pcall(function()
+		local handle = bomb:FindFirstChild("Handle")
+		local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+		if handle and hand and not hand:FindFirstChild("RightGrip") then
+			handle.Anchored = false
+			local grip = Instance.new("Weld")
+			grip.Name = "RightGrip"
+			grip.Part0 = hand
+			grip.Part1 = handle
+			if hand.Name == "RightHand" then
+				grip.C0 = CFrame.new(0, -0.1, 0)
+			else
+				grip.C0 = CFrame.new(0, -1, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+			end
+			grip.C1 = bomb.Grip
+			grip.Parent = hand
+		end
+	end)
+
+	return bomb.Parent == char and bomb or nil
+end
+
+-- Launch, fire the bomb's Remote under our feet, launch again
+mobileBombAction = function()
+	if bombBusy or os.clock() < bombReadyAt then return end
+	if LocalPlayer:GetAttribute("Alive") == false then return end
+	if not findFakeBomb() then
 		cfg.notify("You don't own Bomb", C.accent, "⚠", "Missing item")
 		return
 	end
-	if os.clock() < bombReadyAt or LocalPlayer:GetAttribute("Alive") ~= true then return end
-	local char = LocalPlayer.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum and hum.Health > 0) then return end
 
+	bombBusy = true
+	pcall(function()
+		local bomb = holdFakeBomb()
+		task.wait(0.1)
+		bombLaunch()
+		task.wait(0.12)
+
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local remote = bomb and bomb:FindFirstChild("Remote")
+		if remote and hrp then
+			remote:FireServer(CFrame.new(hrp.Position - Vector3.new(0, 2.5, 0)), 50)
+		end
+		task.wait(0.22)
+		bombLaunch()
+	end)
 	bombReadyAt = os.clock() + BOMB_COOLDOWN
-	hum:ChangeState(Enum.HumanoidStateType.Jumping)
-	local v = hrp.AssemblyLinearVelocity
-	hrp.AssemblyLinearVelocity = Vector3.new(v.X, BOMB_POWER, v.Z)
+	bombBusy = false
+end
+
+-- Using the FakeBomb by hand also launches you
+do
+	local hooked = setmetatable({}, { __mode = "k" })
+
+	local function watchTool(child)
+		if child.Name ~= "FakeBomb" or not child:IsA("Tool") or hooked[child] then return end
+		hooked[child] = true
+		child.Activated:Connect(function()
+			if cfg.bombJump and cfg.alive() then bombLaunch() end
+		end)
+	end
+
+	local function watchCharacter(char)
+		for _, child in ipairs(char:GetChildren()) do watchTool(child) end
+		char.ChildAdded:Connect(watchTool)
+	end
+
+	if LocalPlayer.Character then watchCharacter(LocalPlayer.Character) end
+	LocalPlayer.CharacterAdded:Connect(function(char)
+		task.wait(0.3)
+		watchCharacter(char)
+	end)
 end
 
 -- Round floating button that can be dragged; a tap (no drag) fires onTap
