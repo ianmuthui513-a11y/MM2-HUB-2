@@ -1346,6 +1346,29 @@ do
 		if q then pcall(q, code) end
 	end
 
+	-- every way of asking Roblox for one specific server; the next one is tried when nothing happens
+	local function teleportMethods(sv)
+		return {
+			function()
+				teleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LocalPlayer)
+			end,
+			function()
+				local options = Instance.new("TeleportOptions")
+				options.ServerInstanceId = sv.id
+				teleportService:TeleportAsync(game.PlaceId, { LocalPlayer }, options)
+			end,
+			function()
+				local old = typeof(getthreadidentity) == "function" and getthreadidentity() or 8
+				if typeof(setthreadidentity) == "function" then setthreadidentity(2) end
+				local ok, err = pcall(function()
+					teleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LocalPlayer)
+				end)
+				if typeof(setthreadidentity) == "function" then setthreadidentity(old) end
+				if not ok then error(err) end
+			end,
+		}
+	end
+
 	-- search, notify, teleport; returns true once a teleport has started
 	local function attemptHop()
 		cfg.notify("Looking for a server with " .. cfg.hopMinPlayers .. "+ players...", C.accent, "🌐", "Server Hop", "server", 4)
@@ -1362,22 +1385,47 @@ do
 			cfg.notify("Found server (" .. sv.playing .. "/" .. sv.maxPlayers .. " players)", green, "✔", "Server Hop", "Found server")
 			task.wait(1.5)
 
-			local failed = false
-			local connection = teleportService.TeleportInitFailed:Connect(function(player)
-				if player == LocalPlayer then failed = true end
-			end)
-			local okTeleport = pcall(function()
-				teleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LocalPlayer)
-			end)
-			if not okTeleport then failed = true end
+			local started, failedReason = false, nil
+			local connections = {}
+			-- teleport begun: the state changes, or the game reports a failure with its reason
+			table.insert(connections, LocalPlayer.OnTeleport:Connect(function(state)
+				if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress
+					or state == Enum.TeleportState.WaitingForServer then
+					started = true
+				end
+			end))
+			table.insert(connections, teleportService.TeleportInitFailed:Connect(function(player, result, message)
+				if player == LocalPlayer then failedReason = tostring(message ~= "" and message or result) end
+			end))
 
-			-- a working teleport takes us out of the game, a failed one reports back within a few seconds
-			local t0 = os.clock()
-			while not failed and os.clock() - t0 < 10 do task.wait(0.25) end
-			connection:Disconnect()
-			if not failed then return true end
+			for index, method in ipairs(teleportMethods(sv)) do
+				failedReason = nil
+				local okCall, err = pcall(method)
+				if not okCall then failedReason = tostring(err) end
 
-			cfg.notify("Teleport failed, trying another server", red, "⚠", "Server Hop", "failed")
+				-- wait for proof that the teleport began, or for the reason it did not
+				local t0 = os.clock()
+				while not started and not failedReason and os.clock() - t0 < 6 do task.wait(0.2) end
+				if started then break end
+				warn("[Autofarm] server hop method " .. index .. ": " .. tostring(failedReason or "no response"))
+				-- the server itself refused (full / gone): another method will not help
+				if failedReason and (string.find(failedReason, "Full", 1, true) or string.find(failedReason, "full", 1, true)
+					or string.find(failedReason, "Flooded", 1, true) or string.find(failedReason, "Unauthorized", 1, true)) then
+					break
+				end
+			end
+
+			if started then
+				-- the teleport is under way, give it time to take us out of this server
+				local t1 = os.clock()
+				while not failedReason and os.clock() - t1 < 25 do task.wait(0.25) end
+				for _, connection in ipairs(connections) do connection:Disconnect() end
+				if not failedReason then return true end
+			else
+				for _, connection in ipairs(connections) do connection:Disconnect() end
+			end
+
+			cfg.notify("Teleport failed: " .. tostring(failedReason or "no response"), red, "⚠", "Server Hop", "failed", 4)
 			task.wait(1)
 		end
 		return false
